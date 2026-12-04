@@ -87,8 +87,6 @@ def verify(archive_path: Path) -> None:
 
         constants = _code_strings(module)
         for expected in (
-            "_click_dialog_action",
-            "_wait_for_assignment_ui_idle",
             "Ghi lại",
             "Gửi SMS",
             ".overlay-common.show",
@@ -97,6 +95,10 @@ def verify(archive_path: Path) -> None:
                 raise RuntimeError(
                     f"App đóng gói chưa chứa thay đổi cần thiết: {expected}"
                 )
+        if _find_code(module, "_click_dialog_action") is None or _find_code(
+            module, "_wait_for_assignment_ui_idle"
+        ) is None:
+            raise RuntimeError("App đóng gói chưa chứa helper xử lý popup mới")
         save_method = _find_code(module, "_save_and_send_sms")
         actions = (
             [
