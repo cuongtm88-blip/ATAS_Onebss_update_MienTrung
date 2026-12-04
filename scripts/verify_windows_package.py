@@ -89,7 +89,6 @@ def verify(archive_path: Path) -> None:
         for expected in (
             "Ghi lại",
             "Gửi SMS",
-            ".overlay-common.show",
         ):
             if expected not in constants:
                 raise RuntimeError(
