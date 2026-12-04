@@ -33,6 +33,21 @@ jobs:
         run: |
           $version = uv run python -c "from ats_onebss import __version__; print(__version__)"
           Compress-Archive -Path "dist/ATS-OneBSS" -DestinationPath "dist/ATS-OneBSS-Windows-x64-$version.zip"
+      - name: Verify packaged app and embedded changes
+        shell: pwsh
+        run: |
+          $version = uv run python -c "from ats_onebss import __version__; print(__version__)"
+          uv run python scripts/verify_windows_package.py "dist/ATS-OneBSS-Windows-x64-$version.zip"
+      - name: Launch app without starting assignment
+        shell: pwsh
+        run: |
+          $app = Resolve-Path "dist/ATS-OneBSS/ATS-OneBSS.exe"
+          $process = Start-Process -FilePath $app -PassThru
+          Start-Sleep -Seconds 8
+          if ($process.HasExited) {
+            throw "ATS-OneBSS exited during startup smoke check (exit code $($process.ExitCode))."
+          }
+          Stop-Process -Id $process.Id -Force
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:

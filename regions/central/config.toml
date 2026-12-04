@@ -8,7 +8,7 @@ batch_size = 20
 timeout_ms = 30000
 
 [rules]
-file = "../../MT/Giao phiếu_MT_v1.xlsx"
+file = "../../Giao phiếu_MT_v1.xlsx"
 projects_file = "project_rules.toml"
 use_backup_members = true
 force_voice_brandname_rule = true

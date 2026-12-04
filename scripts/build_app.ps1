@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
-$ruleWorkbook = Get-ChildItem -LiteralPath "MT" -File -Filter "*.xlsx" |
+$ruleWorkbook = Get-ChildItem -LiteralPath "." -File -Filter "*.xlsx" |
   Where-Object {
     $_.Name.Normalize([Text.NormalizationForm]::FormC) -eq "Giao phiếu_MT_v1.xlsx"
   } |
@@ -21,7 +21,7 @@ uv run pyinstaller `
   --collect-submodules encodings `
   --add-data "regions.toml;." `
   --add-data "regions/central;regions/central" `
-  --add-data "$($ruleWorkbook.FullName);MT" `
+  --add-data "$($ruleWorkbook.FullName);." `
   --add-data "assets/vinaphone-logo.png;assets" `
   src/ats_onebss/gui_main.py
 

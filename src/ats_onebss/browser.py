@@ -570,6 +570,90 @@ async def _visible(locator: Locator, timeout_ms: int = 30_000) -> Locator:
     raise RuntimeError("Không tìm thấy phần tử đang hiển thị")
 
 
+async def _wait_for_assignment_ui_idle(page: Page, timeout_ms: int) -> None:
+    await page.wait_for_function(
+        """() => !Array.from(document.querySelectorAll('.overlay-common.show'))
+            .some(element => {
+                const style = getComputedStyle(element);
+                return style.display !== 'none' &&
+                    style.visibility !== 'hidden' &&
+                    Number(style.opacity || '1') > 0;
+            })""",
+        timeout=timeout_ms,
+    )
+
+
+async def _click_dialog_action(page: Page, label: str, timeout_ms: int) -> None:
+    """Click one exact action in the current assignment popup without viewport input."""
+    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    dialogs = page.locator('[role="dialog"]', has_text="Giao phiếu nhân viên")
+    wanted = normalize(label)
+
+    while asyncio.get_running_loop().time() < deadline:
+        remaining_ms = max(
+            1, int((deadline - asyncio.get_running_loop().time()) * 1000)
+        )
+        try:
+            await _wait_for_assignment_ui_idle(page, min(500, remaining_ms))
+        except Exception:
+            await asyncio.sleep(0.1)
+            continue
+
+        active_dialog: Locator | None = None
+        for index in range(await dialogs.count() - 1, -1, -1):
+            candidate_dialog = dialogs.nth(index)
+            if await candidate_dialog.is_visible():
+                active_dialog = candidate_dialog
+                break
+
+        if active_dialog is not None:
+            links = active_dialog.locator("a")
+            matches: list[Locator] = []
+            for index in range(await links.count()):
+                link = links.nth(index)
+                if not await link.is_visible():
+                    continue
+                if normalize(await link.inner_text()) == wanted:
+                    matches.append(link)
+
+            if len(matches) > 1:
+                raise RuntimeError(
+                    f"Có nhiều nút '{label}' trong popup giao phiếu đang hiển thị"
+                )
+            if matches:
+                clicked = await matches[0].evaluate(
+                    """element => {
+                        const overlayVisible = Array.from(document.querySelectorAll(
+                            '.overlay-common.show'
+                        )).some(overlay => {
+                            const style = getComputedStyle(overlay);
+                            return style.display !== 'none' &&
+                                style.visibility !== 'hidden' &&
+                                Number(style.opacity || '1') > 0;
+                        });
+                        const style = getComputedStyle(element);
+                        if (overlayVisible || !element.isConnected ||
+                            element.getClientRects().length === 0 ||
+                            style.display === 'none' ||
+                            style.visibility === 'hidden' ||
+                            element.hasAttribute('disabled') ||
+                            element.getAttribute('aria-disabled') === 'true' ||
+                            element.classList.contains('disabled')) {
+                            return false;
+                        }
+                        element.click();
+                        return true;
+                    }"""
+                )
+                if clicked:
+                    return
+        await asyncio.sleep(0.1)
+
+    raise RuntimeError(
+        f"Không tìm thấy duy nhất nút '{label}' đang hoạt động trong popup giao phiếu"
+    )
+
+
 async def _set_hidden_checkbox(checkbox: Locator, checked: bool) -> None:
     """Toggle a Syncfusion checkbox and wait for its state to settle."""
     if await checkbox.is_checked() == checked:
@@ -1827,16 +1911,13 @@ class OneBSSClient:
             f"Không chọn được nhiệm vụ cho {assignee} sau 3 lần thử: {last_error}"
         ) from last_error
 
-    async def _save_and_send_sms(self, dialog: Locator) -> None:
+    async def _save_and_send_sms(self) -> None:
         assert self.page
-        save = await _visible(dialog.locator("a", has_text="Ghi lại"))
-        await save.click()
+        timeout_ms = self.session.config.timeout_ms
+        await _click_dialog_action(self.page, "Ghi lại", timeout_ms)
         await self.page.wait_for_timeout(750)
-        await self.page.wait_for_function(
-            "() => !document.querySelector('.overlay-common.show')"
-        )
-        sms = await _visible(dialog.locator("a", has_text="Gửi SMS"))
-        await sms.click()
+        await _wait_for_assignment_ui_idle(self.page, timeout_ms)
+        await _click_dialog_action(self.page, "Gửi SMS", timeout_ms)
         confirmation = await _visible(
             self.page.locator(".el-message-box__wrapper").filter(
                 has_text="Bạn có chắc chắn gửi SMS"
@@ -1980,8 +2061,8 @@ class OneBSSClient:
                         )
 
                 if not has_new:
-                    dialog = await self._select_single_assignee(new_assignee)
-                    await self._save_and_send_sms(dialog)
+                    await self._select_single_assignee(new_assignee)
+                    await self._save_and_send_sms()
 
                 # Treat reassignment as successful only when the live lower
                 # grid contains the replacement exactly once and no old row.
@@ -2192,30 +2273,7 @@ class OneBSSClient:
                 await name_filter.fill("")
                 await name_filter.press("Enter")
 
-        save = await _visible(dialog.locator("a", has_text="Ghi lại"))
-        await save.click()
-        # Saving re-renders names using OneBSS's own Unicode representation.
-        # Waiting for the Excel spelling can time out even after a successful
-        # save. Wait for the save/loading cycle instead.
-        await self.page.wait_for_timeout(750)
-        await self.page.wait_for_function(
-            "() => !document.querySelector('.overlay-common.show')"
-        )
-
-        # Requirement: click Send SMS and accept the website's confirmation,
-        # but do not wait for or infer delivery success.
-        sms = await _visible(dialog.locator("a", has_text="Gửi SMS"))
-        await sms.click()
-        confirmation = await _visible(
-            self.page.locator(".el-message-box__wrapper").filter(
-                has_text="Bạn có chắc chắn gửi SMS"
-            )
-        )
-        confirm_button = await _visible(
-            confirmation.locator("button").filter(has_text="OK")
-        )
-        await confirm_button.click()
-        await confirmation.wait_for(state="hidden")
+        await self._save_and_send_sms()
 
         await _close_assignment_dialogs(self.page)
 

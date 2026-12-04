@@ -1,0 +1,3 @@
+Mã nguồn gốc Miền Trung ATS OneBSS v0.9.72
+Git tag: v0.9.72
+Commit: 5d1ce1c38ed64c6dab79121384d555f866b8da13

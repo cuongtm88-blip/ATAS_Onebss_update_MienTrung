@@ -98,15 +98,9 @@ from .ingest import INGEST_API_TOKEN_ENV
 APP_NAME = "ATS OneBSS"
 RESOURCE_FILES = (
     "regions.toml",
-    "config.toml",
-    "project_rules.toml",
-    "Giao phiếu_demo2.xlsx",
-    "MN/config.toml",
-    "MN/project_rules_MN.toml",
-    "MN/Giao_phieu_MN.xlsx",
     "regions/central/config.toml",
     "regions/central/project_rules.toml",
-    "MT/Giao phiếu_MT_v1.xlsx",
+    "Giao phiếu_MT_v1.xlsx",
 )
 
 
@@ -148,7 +142,7 @@ def prepare_runtime_root() -> Path:
     refreshable_defaults = {
         "regions/central/project_rules.toml",
         "regions/central/config.toml",
-        "MT/Giao phiếu_MT_v1.xlsx",
+        "Giao phiếu_MT_v1.xlsx",
     }
     for relative in RESOURCE_FILES:
         source_file = source / relative
