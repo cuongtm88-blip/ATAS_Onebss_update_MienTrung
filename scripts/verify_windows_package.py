@@ -112,8 +112,8 @@ def verify(archive_path: Path) -> None:
             raise RuntimeError("App không lưu rồi mới gửi SMS theo đúng thứ tự")
 
     print(
-        f"Gói Windows ATS OneBSS Miền Trung {expected_version} đạt kiểm tra; "
-        "đúng workbook và có mã xử lý popup mới."
+        f"Windows package ATS OneBSS Central {expected_version} verified: "
+        "matching workbook and updated popup handlers."
     )
 
 
