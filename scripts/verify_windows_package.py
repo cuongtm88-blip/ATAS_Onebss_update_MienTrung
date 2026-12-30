@@ -69,6 +69,14 @@ def verify(archive_path: Path) -> None:
         if source_hash != package_hash:
             raise RuntimeError("Workbook trong gói không khớp workbook nguồn MT")
 
+        for filename in (
+            "regions.toml",
+            "regions/central/config.toml",
+            "regions/central/project_rules.toml",
+        ):
+            if package.read(f"{root}_internal/{filename}") != (ROOT / filename).read_bytes():
+                raise RuntimeError(f"Cấu hình trong gói không khớp nguồn MT: {filename}")
+
         binary = package.read(f"{root}ATS-OneBSS.exe")
         with tempfile.TemporaryDirectory() as temp_dir:
             executable = Path(temp_dir) / "ATS-OneBSS.exe"
@@ -98,6 +106,13 @@ def verify(archive_path: Path) -> None:
             module, "_wait_for_assignment_ui_idle"
         ) is None:
             raise RuntimeError("App đóng gói chưa chứa helper xử lý popup mới")
+        for name in (
+            "_grid_ticket_rows", "_select_assignment_tickets", "_verify_assignment_popup"
+        ):
+            if _find_code(module, name) is None:
+                raise RuntimeError(f"App đóng gói thiếu xử lý lưới OneBSS: {name}")
+        if not any("shadowRoot" in value for value in constants):
+            raise RuntimeError("App đóng gói thiếu xử lý checkbox Shadow DOM")
         save_method = _find_code(module, "_save_and_send_sms")
         actions = (
             [
@@ -113,7 +128,7 @@ def verify(archive_path: Path) -> None:
 
     print(
         f"Windows package ATS OneBSS Central {expected_version} verified: "
-        "matching workbook and updated popup handlers."
+        "matching workbook, Central configuration and updated grid/popup handlers."
     )
 
 

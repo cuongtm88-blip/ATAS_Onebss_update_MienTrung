@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from playwright.async_api import BrowserContext, Locator, Page, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .config import Config
 from .models import Assignment, ProjectRule, Ticket
@@ -516,40 +517,76 @@ def _province_from_address(address: str) -> str:
     return ""
 
 
-async def _row_matches_ticket(row: Locator, ticket: Ticket) -> bool:
-    """Validate the selected row using the complete sale-ticket identity."""
-    transaction_id = normalize(ticket.transaction_id)
-    subscriber_id = normalize(ticket.subscriber_id)
-    if not transaction_id:
-        return False
-    cells = await row.locator("td").evaluate_all(
-        """cells => cells.map(cell => ({
-            text: cell.innerText,
-            label: cell.getAttribute('aria-label') || ''
-        }))"""
+_GRID_ROWS = ".e-gridcontent tr.e-row:visible"
+_TICKET_COLUMNS = ("mã giao dịch bán", "mã thuê bao bán")
+_ROW_CHECKBOX = "td.column-check-selected input[type=checkbox], input.e-checkselect"
+
+
+async def _grid_ticket_rows(grid: Locator) -> list[dict]:
+    """Join frozen and scrollable row fragments by the grid's row index."""
+    fragments = await grid.locator(_GRID_ROWS).evaluate_all(
+        r"""rows => rows.map((row, index) => {
+            const cells = [...row.cells];
+            const checks = cells.flatMap(cell => [
+                ...cell.querySelectorAll(cell.matches('td.column-check-selected')
+                    ? 'input[type=checkbox]' : 'input.e-checkselect'),
+                ...(cell.matches('td.column-check-selected')
+                    ? [...cell.querySelectorAll('span')].flatMap(host =>
+                        [...(host.shadowRoot?.querySelectorAll('input[type=checkbox]') ?? [])])
+                    : [])
+            ]);
+            const input = checks.length === 1 ? checks[0] : null;
+            const aria = input?.getAttribute('aria-checked');
+            return {
+                index,
+                rowIndex: row.getAttribute('data-rowindex') ??
+                    row.getAttribute('aria-rowindex') ?? row.getAttribute('data-uid'),
+                cells: cells.map(cell => ({
+                    label: (cell.getAttribute('aria-label') || '')
+                        .match(/(?:^|\s)column header\s+(.*)$/i)?.[1] || '',
+                    text: cell.innerText.trim()
+                })),
+                hasCheckbox: checks.length > 0 ||
+                    cells.some(cell => cell.matches('td.column-check-selected')),
+                checked: input && aria !== 'mixed'
+                    ? (aria === 'true' || aria === 'false' ? aria === 'true' : input.checked)
+                    : null
+            };
+        })""",
     )
-    transaction_cells = [
-        cell for cell in cells
-        if "mã giao dịch bán" in normalize(cell.get("label", ""))
-    ]
-    subscriber_cells = [
-        cell for cell in cells
-        if "mã thuê bao bán" in normalize(cell.get("label", ""))
-    ]
-    # Syncfusion exposes the actual column name in aria-label. Do not fall
-    # back to searching arbitrary cells: a matching value in another column
-    # is not proof that this is the requested sale row.
-    if not transaction_cells or (subscriber_id and not subscriber_cells):
-        return False
-    transaction_matches = any(
-        normalize(cell.get("text", "")) == transaction_id
-        for cell in transaction_cells
-    )
-    subscriber_matches = not subscriber_id or any(
-        normalize(cell.get("text", "")) == subscriber_id
-        for cell in subscriber_cells
-    )
-    return transaction_matches and subscriber_matches
+    grouped: dict[tuple[str, str | int], dict] = {}
+    for fragment in fragments:
+        row_index = fragment["rowIndex"]
+        key = ("grid", row_index) if row_index is not None else ("dom", fragment["index"])
+        row = grouped.setdefault(key, {"cells": {}, "row": None, "checkbox": None,
+                                       "checked": None, "ambiguous": False})
+        if fragment["hasCheckbox"]:
+            row["ambiguous"] |= row["checkbox"] is not None
+            row["checkbox"] = fragment["index"]
+            row["checked"] = fragment["checked"]
+        for cell in fragment["cells"]:
+            label = normalize(cell["label"])
+            if not label:
+                continue
+            if label in row["cells"] and row["cells"][label] != cell["text"]:
+                row["ambiguous"] = True
+            row["cells"][label] = cell["text"]
+            if label == _TICKET_COLUMNS[0]:
+                row["ambiguous"] |= row["row"] is not None
+                row["row"] = fragment["index"]
+    return sorted(grouped.values(), key=lambda row: (row["row"] is None, row["row"] or 0))
+
+
+def _grid_ticket_pair(row: dict) -> tuple[str, str] | None:
+    cells = row["cells"]
+    transaction, subscriber = _TICKET_COLUMNS
+    if row["ambiguous"] or not cells.get(transaction) or subscriber not in cells:
+        return None
+    return normalize(cells[transaction]), normalize(cells[subscriber])
+
+
+def _ticket_pair(ticket: Ticket) -> tuple[str, str]:
+    return normalize(ticket.transaction_id), normalize(ticket.subscriber_id)
 
 
 async def _visible(locator: Locator, timeout_ms: int = 30_000) -> Locator:
@@ -652,29 +689,6 @@ async def _click_dialog_action(page: Page, label: str, timeout_ms: int) -> None:
     raise RuntimeError(
         f"Không tìm thấy duy nhất nút '{label}' đang hoạt động trong popup giao phiếu"
     )
-
-
-async def _set_hidden_checkbox(checkbox: Locator, checked: bool) -> None:
-    """Toggle a Syncfusion checkbox and wait for its state to settle."""
-    if await checkbox.is_checked() == checked:
-        return
-    try:
-        if checked:
-            await checkbox.check(force=True, timeout=5_000)
-        else:
-            await checkbox.uncheck(force=True, timeout=5_000)
-    except Exception:
-        # Syncfusion may hide the native input behind its visible frame.
-        if await checkbox.is_checked() != checked:
-            frame = checkbox.locator("xpath=..").locator(".e-frame")
-            if await frame.count():
-                await frame.click(timeout=5_000)
-    deadline = asyncio.get_running_loop().time() + 5
-    while asyncio.get_running_loop().time() < deadline:
-        if await checkbox.is_checked() == checked:
-            return
-        await asyncio.sleep(0.1)
-    raise RuntimeError("OneBSS không cập nhật trạng thái checkbox")
 
 
 async def _row_with_normalized_text(rows: Locator, wanted: str, timeout_ms: int) -> Locator:
@@ -1410,56 +1424,31 @@ class OneBSSClient:
                 pass
             await self.ensure_main_grid_page_size(self._page_size)
             grid = await self._main_grid()
-        headers = [normalize(text) for text in await grid.locator(".e-gridheader .e-headertext").all_inner_texts()]
-        rows = grid.locator(".e-gridcontent tr.e-row")
         result: list[Ticket] = []
         aliases = {
             "transaction_id": {"mã giao dịch bán"},
             "subscriber_id": {"mã thuê bao bán"},
             "service": {"dịch vụ"},
             "service_type": {"loại hình"},
-            "contract_type": {"loại hđ"},
+            "contract_type": {"loại hđ", "loại hợp đồng"},
             "installation_type": {"kiểu lắp đặt", "kiểu lđ"},
             "channel_type": {"loại kênh"},
             "vip_status": {"vip xử lý"},
             "subscriber_name": {"tên thuê bao"},
-            "customer_name": {"tên kh", "tên khách hàng"},
-            "labor_address": {"địa chỉ lđ", "địa chỉ lao động"},
-            "labor_province": {"tỉnh lđ", "tỉnh lao động"},
+            "labor_address": {"địa chỉ lđ", "địa chỉ lao động", "địa chỉ lắp đặt"},
+            "labor_province": {"tỉnh lđ", "tỉnh lao động", "tỉnh lắp đặt"},
             "delivery_unit": {"đơn vị giao"},
             "management_province": {"tỉnh quản lý hđ", "tỉnh quản lý hợp đồng"},
         }
-        for row_index in range(await rows.count()):
-            cell_data = await rows.nth(row_index).locator("td").evaluate_all(
-                """cells => cells.map(cell => ({
-                    text: cell.innerText,
-                    label: cell.getAttribute('aria-label') || ''
-                }))"""
-            )
-            cells = [cell["text"] for cell in cell_data]
-            # Syncfusion adds a leading checkbox cell that has no .e-headertext.
-            offset = 1 if len(cells) == len(headers) + 1 else 0
-            record: dict[str, str] = {}
-            raw: dict[str, str] = {}
-            for index, value in enumerate(cells):
-                header_index = index - offset
-                header = ""
-                aria_header = normalize(cell_data[index]["label"])
-                # Syncfusion exposes the real column name in aria-label even
-                # when horizontal virtualization splits or hides that column.
-                for names in aliases.values():
-                    match = next((name for name in names if name in aria_header), None)
-                    if match:
-                        header = match
-                        break
-                if not header and 0 <= header_index < len(headers):
-                    header = headers[header_index]
-                raw[header] = value.strip()
-                for key, names in aliases.items():
-                    if header in names:
-                        record[key] = value.strip()
-            # Survey/work-order tickets may legitimately have no subscriber
-            # code. The transaction id is sufficient to identify them.
+        for row in await _grid_ticket_rows(grid):
+            if _grid_ticket_pair(row) is None:
+                continue
+            raw = row["cells"]
+            record = {
+                key: value for label, value in raw.items()
+                for key, names in aliases.items() if label in names
+            }
+            record.setdefault("service", "")
             if record.get("transaction_id"):
                 record.setdefault("subscriber_id", "")
                 ticket = Ticket(raw=raw, **record)
@@ -1481,7 +1470,6 @@ class OneBSSClient:
                     subscriber_name=(
                         ticket.subscriber_name or metadata["subscriber_name"]
                     ),
-                    customer_name=ticket.customer_name or metadata["customer_name"],
                     notes=ticket.notes or metadata["notes"],
                     labor_address=ticket.labor_address or metadata["labor_address"],
                     connection_address=(
@@ -1503,14 +1491,15 @@ class OneBSSClient:
 
     async def _ticket_row(self, ticket: Ticket) -> Locator:
         grid = await self._main_grid()
-        rows = grid.locator(".e-gridcontent tr.e-row")
-        for index in range(await rows.count()):
-            row = rows.nth(index)
-            if await _row_matches_ticket(row, ticket):
-                return row
-        raise RuntimeError(f"Không còn thấy phiếu {ticket.key} trên trang")
+        matches = [
+            row["row"] for row in await _grid_ticket_rows(grid)
+            if _grid_ticket_pair(row) == _ticket_pair(ticket)
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(f"Không xác định được duy nhất dòng phiếu {ticket.key}")
+        return grid.locator(_GRID_ROWS).nth(matches[0])
 
-    async def _detail_value(self, label: str) -> str:
+    async def _detail_value(self, *labels: str) -> str:
         """Read an exact field from OneBSS's selected-ticket detail form."""
         assert self.page
         rows = self.page.locator("#frmGiaoViecVIP .info-row")
@@ -1519,9 +1508,11 @@ class OneBSSClient:
             keys = row.locator(".key")
             if not await keys.count() or not await row.is_visible():
                 continue
-            if normalize(await keys.first.inner_text()) != normalize(label):
+            if normalize((await keys.first.inner_text()).rstrip(" *:")) not in {
+                normalize(label) for label in labels
+            }:
                 continue
-            field = row.locator("input")
+            field = row.locator("input, textarea")
             if await field.count():
                 return (await field.first.input_value()).strip()
         return ""
@@ -1544,19 +1535,14 @@ class OneBSSClient:
         except Exception:
             return False
 
-        expected_transaction = normalize(ticket.transaction_id)
-        expected_subscriber_name = normalize(ticket.subscriber_name)
+        expected = _ticket_pair(ticket)
         deadline = asyncio.get_running_loop().time() + 8
         while asyncio.get_running_loop().time() < deadline:
-            shown_transaction = normalize(await self._detail_value("Mã GD bán"))
-            shown_subscriber_name = normalize(await self._detail_value("Tên TB"))
-            if (
-                shown_transaction == expected_transaction
-                and (
-                    not expected_subscriber_name
-                    or shown_subscriber_name == expected_subscriber_name
-                )
-            ):
+            transaction = await self._detail_value("Mã GD bán", "Mã giao dịch bán")
+            subscriber = await self._detail_value(
+                "Mã TB bán", "Mã thuê bao bán", "Mã TB thi công", "Mã thuê bao thi công"
+            )
+            if (normalize(transaction), normalize(subscriber)) == expected:
                 return True
             await self.page.wait_for_timeout(250)
         return False
@@ -1599,9 +1585,6 @@ class OneBSSClient:
         """
         assert self.page
         enriched: list[Ticket] = []
-        customer_rules = any(
-            "customer_name" in rule.match_fields for rule in project_rules
-        )
         requires_detail_project_verification = any(
             {"customer_name", "subscriber_name"}.intersection(rule.match_fields)
             for rule in project_rules
@@ -1625,7 +1608,7 @@ class OneBSSClient:
                 if any(field == "notes" for field, _ in rule.required_contains)
                 and unaccent(rule.contains) in unaccent(visible_names)
             ]
-            needs_customer = customer_rules and not ticket.customer_name
+            needs_customer = not ticket.customer_name
             needs_subscriber = not ticket.subscriber_name
             route_resolves = any(
                 unaccent(location) in unaccent(getattr(ticket, route_field, ""))
@@ -1653,23 +1636,16 @@ class OneBSSClient:
                 and not needs_address
                 and not needs_notes
             ):
-                # On this OneBSS screen Tên thuê bao is the grid rendering of
-                # the detail field Tên KH. Avoid reopening every unrelated row.
-                enriched.append(ticket if ticket.customer_name else replace(
-                    ticket, customer_name=ticket.subscriber_name
-                ))
+                enriched.append(ticket)
                 continue
             cached = self._ticket_details.get(ticket.key)
             if cached is None:
-                row = await self._ticket_row(ticket)
-                await row.click()
-                # The row identity is exact, but its detail panel updates
-                # asynchronously. Confirm the form itself before trusting any
-                # project fields; a non-empty Tên KH alone may be stale.
-                row_matches = await _row_matches_ticket(row, ticket)
-                details_match = (
-                    row_matches and await self._wait_for_ticket_detail(ticket)
-                )
+                try:
+                    row = await self._ticket_row(ticket)
+                    await row.click(timeout=self.session.config.timeout_ms)
+                    details_match = await self._wait_for_ticket_detail(ticket)
+                except (RuntimeError, PlaywrightTimeoutError):
+                    details_match = False
                 customer_name = ""
                 subscriber_name = ""
                 notes = ""
@@ -1681,7 +1657,7 @@ class OneBSSClient:
                     # assuming one fixed delay is sufficient.
                     customer_deadline = asyncio.get_running_loop().time() + 6
                     while asyncio.get_running_loop().time() < customer_deadline:
-                        customer_name = await self._detail_value("Tên KH")
+                        customer_name = await self._detail_value("Tên KH", "Tên khách hàng")
                         if customer_name:
                             break
                         await self.page.wait_for_timeout(300)
@@ -1691,7 +1667,7 @@ class OneBSSClient:
                 # override for a different ticket.
                 if requires_detail_project_verification and not details_match:
                     customer_name = ""
-                    subscriber_name = ""
+                    subscriber_name = ticket.subscriber_name
                     notes = ""
                     labor_address = ""
                     connection_address = ""
@@ -1700,7 +1676,10 @@ class OneBSSClient:
                     # selected form, never fall back to API/grid/pending data.
                     # An empty form value is intentionally left empty so CLI
                     # keeps the ticket pending instead of guessing a project.
-                    subscriber_name = await self._detail_value("Tên TB")
+                    subscriber_name = (
+                        await self._detail_value("Tên TB", "Tên thuê bao")
+                        or ticket.subscriber_name
+                    )
                     notes = await self._detail_value("Ghi chú")
                     labor_address = await self._detail_value("Địa chỉ LĐ")
                     connection_address = ticket.connection_address
@@ -1708,7 +1687,7 @@ class OneBSSClient:
                     customer_name = customer_name or ticket.customer_name
                     subscriber_name = (
                         subscriber_name
-                        or (await self._detail_value("Tên TB") if details_match else "")
+                        or (await self._detail_value("Tên TB", "Tên thuê bao") if details_match else "")
                         or ticket.subscriber_name
                     )
                     notes = notes or (
@@ -1729,7 +1708,7 @@ class OneBSSClient:
                     connection_address,
                     labor_province,
                 )
-                if not (requires_detail_project_verification and not details_match):
+                if details_match and (customer_name or not needs_customer):
                     self._ticket_details[ticket.key] = cached
             (
                 customer_name,
@@ -1959,39 +1938,8 @@ class OneBSSClient:
                 await self.ensure_assignment_filters("Tất cả")
                 await self.clear_main_grid_filters()
                 await self.refresh_tickets()
-                grid = await self._main_grid()
-                checkboxes = grid.locator(".e-gridcontent input.e-checkselect")
-                for index in range(await checkboxes.count()):
-                    checkbox = checkboxes.nth(index)
-                    if await checkbox.is_checked():
-                        await _set_hidden_checkbox(checkbox, False)
-                row = await self._filter_main_grid_ticket(ticket)
-                checkbox = row.locator("input.e-checkselect")
-                if not await checkbox.is_checked():
-                    await _set_hidden_checkbox(checkbox, True)
-                await self.page.wait_for_timeout(750)
-                await self.page.wait_for_function(
-                    "() => !document.querySelector('.overlay-common.show')"
-                )
-                action = await _visible(
-                    self.page.locator(
-                        "#frmGiaoViecVIP .list-actions-top a", has_text="Giao việc"
-                    )
-                )
-                await action.click()
-                dialog, _employee_grid = await _visible_employee_grid(
-                    self.page, self.session.config.timeout_ms
-                )
-                selected_rows = dialog.locator(".e-grid").first.locator(
-                    ".e-gridcontent tr.e-row"
-                )
-                selected_text = " ".join(await selected_rows.all_inner_texts())
-                if ticket.transaction_id not in selected_text or (
-                    ticket.subscriber_id and ticket.subscriber_id not in selected_text
-                ):
-                    raise AssignmentPopupError(
-                        "Phiếu trong popup không khớp lệnh giao lại"
-                    )
+                await self._filter_main_grid_ticket(ticket)
+                dialog, _employee_grid = await self._open_assignment([ticket])
 
                 assigned_grid = await _visible_assigned_grid(
                     dialog, self.session.config.timeout_ms
@@ -2062,6 +2010,7 @@ class OneBSSClient:
 
                 if not has_new:
                     await self._select_single_assignee(new_assignee)
+                    await self._verify_assignment_popup([ticket])
                     await self._save_and_send_sms()
 
                 # Treat reassignment as successful only when the live lower
@@ -2101,6 +2050,94 @@ class OneBSSClient:
                     ) from error
                 await self.page.wait_for_timeout(600)
 
+    async def _select_assignment_tickets(self, tickets: list[Ticket]) -> None:
+        assert self.page
+        expected = {_ticket_pair(ticket) for ticket in tickets}
+        if not expected or len(expected) != len(tickets):
+            raise AssignmentPopupError("Lô giao việc rỗng hoặc trùng cặp mã GD và mã TB")
+        timeout = self.session.config.timeout_ms
+        attempted: set[frozenset[tuple[str, str]]] = set()
+        # Re-read after every click. OneBSS may replace both halves of the grid.
+        for _ in range(2 * len(await _grid_ticket_rows(await self._main_grid())) + 1):
+            await _wait_for_assignment_ui_idle(self.page, timeout)
+            grid = await self._main_grid()
+            rows = await _grid_ticket_rows(grid)
+            states = {}
+            for row in rows:
+                pair = _grid_ticket_pair(row)
+                if pair is None or row["checked"] is None or pair in states:
+                    raise AssignmentPopupError(
+                        "Không xác minh được cặp mã và checkbox tương ứng trên lưới OneBSS"
+                    )
+                states[pair] = row
+            if not expected <= states.keys():
+                raise AssignmentPopupError("Không còn đầy đủ phiếu của lô trên lưới OneBSS")
+            selected = {pair for pair, row in states.items() if row["checked"]}
+            if selected == expected:
+                return
+            selection = frozenset(selected)
+            if selection in attempted:
+                raise AssignmentPopupError("OneBSS không cập nhật checkbox sau khi bấm")
+            # Remove unwanted selections before adding missing tickets.
+            pair = next(iter(sorted((selected - expected) or (expected - selected))))
+            fragment = states[pair]["checkbox"]
+            checkbox = grid.locator(_GRID_ROWS).nth(fragment).locator(_ROW_CHECKBOX)
+            if await checkbox.count() != 1:
+                raise AssignmentPopupError(f"Không tìm thấy duy nhất checkbox của {pair}")
+            handle = await checkbox.element_handle(timeout=timeout)
+            try:
+                current = await _grid_ticket_rows(grid)
+                if current != rows:
+                    continue
+                await handle.click(timeout=timeout)
+                attempted.add(selection)
+            except PlaywrightTimeoutError as error:
+                raise AssignmentPopupError(f"Không bấm được checkbox của {pair}") from error
+            finally:
+                await handle.dispose()
+            # Let the loader mount before checking that the UI is idle.
+            await self.page.wait_for_timeout(250)
+        raise AssignmentPopupError("Checkbox OneBSS chưa khớp đúng lô giao việc")
+
+    async def _verify_assignment_popup(
+        self, tickets: list[Ticket]
+    ) -> tuple[Locator, Locator]:
+        assert self.page
+        timeout = self.session.config.timeout_ms
+        expected = sorted(_ticket_pair(ticket) for ticket in tickets)
+        try:
+            await _wait_for_assignment_ui_idle(self.page, timeout)
+            dialog, employee_grid = await _visible_employee_grid(self.page, timeout)
+            grid = dialog.locator(".e-grid:visible").first
+            rows = await _grid_ticket_rows(grid)
+            actual = [_grid_ticket_pair(row) for row in rows]
+            if None in actual or sorted(actual) != expected:
+                raise AssignmentPopupError(
+                    f"Danh sách phiếu trong popup không khớp lô dự kiến "
+                    f"({len(actual)}/{len(expected)} dòng); dừng trước khi lưu"
+                )
+            # A paginated popup can hide additional rows beyond the DOM snapshot.
+            pagers = grid.locator(".e-pager:visible")
+            for index in range(await pagers.count()):
+                pager = pagers.nth(index)
+                if await pager.locator(".e-nextpage:not(.e-disable):visible").count():
+                    raise AssignmentPopupError("Popup có thêm trang phiếu chưa xác minh")
+            return dialog, employee_grid
+        except (PlaywrightTimeoutError, RuntimeError) as error:
+            if isinstance(error, AssignmentPopupError):
+                raise
+            raise AssignmentPopupError(f"Không xác minh được popup Giao việc: {error}") from error
+
+    async def _open_assignment(self, tickets: list[Ticket]) -> tuple[Locator, Locator]:
+        assert self.page
+        await self._select_assignment_tickets(tickets)
+        action = await _visible(
+            self.page.locator("#frmGiaoViecVIP .list-actions-top a", has_text="Giao việc"),
+            self.session.config.timeout_ms,
+        )
+        await action.click(timeout=self.session.config.timeout_ms)
+        return await self._verify_assignment_popup(tickets)
+
     async def _assign_once(self, assignments: list[Assignment]) -> None:
         if not assignments:
             return
@@ -2113,62 +2150,8 @@ class OneBSSClient:
         # for a moment. Never let that stale dialog cover the next batch.
         await _close_assignment_dialogs(self.page)
 
-        # Never inherit a selection from the previous batch.
-        grid = await self._main_grid()
-        checkboxes = grid.locator(".e-gridcontent input.e-checkselect")
-        for index in range(await checkboxes.count()):
-            checkbox = checkboxes.nth(index)
-            if await checkbox.is_checked():
-                # Syncfusion visually replaces this input with a styled span,
-                # leaving the real checkbox hidden. A normal Playwright click
-                # therefore waits forever for the input to become visible.
-                await _set_hidden_checkbox(checkbox, False)
-
-        for assignment in assignments:
-            row = await self._ticket_row(assignment.ticket)
-            checkbox = row.locator("input.e-checkselect")
-            if not await checkbox.is_checked():
-                await _set_hidden_checkbox(checkbox, True)
-
-        # Refuse to click through an open filter/loading overlay. Clicking the
-        # action with force here could assign a stale or unintended selection.
-        # Row-selection updates create the loading overlay asynchronously, so
-        # give it time to appear before waiting for its removal.
-        await self.page.wait_for_timeout(750)
-        await self.page.wait_for_function(
-            """() => !Array.from(document.querySelectorAll(
-                '.overlay-common.show'
-              )).some(element => {
-                const style = getComputedStyle(element);
-                return style.display !== 'none' && style.visibility !== 'hidden';
-              })"""
-        )
-
-        action = await _visible(
-            self.page.locator("#frmGiaoViecVIP .list-actions-top a", has_text="Giao việc")
-        )
-        await action.click()
-        try:
-            dialog, employee_grid = await _visible_employee_grid(
-                self.page, self.session.config.timeout_ms
-            )
-        except Exception as error:
-            raise AssignmentPopupError(
-                f"Popup Giao việc không tải được bảng nhân viên: {error}"
-            ) from error
-        selected_rows = dialog.locator(".e-grid").first.locator(".e-gridcontent tr.e-row")
-        selected_texts = await selected_rows.all_inner_texts()
-        expected = {
-            (item.ticket.transaction_id, item.ticket.subscriber_id) for item in assignments
-        }
-        matched = {
-            pair for pair in expected
-            if any(pair[0] in text and pair[1] in text for text in selected_texts)
-        }
-        if len(selected_texts) != len(assignments) or matched != expected:
-            raise AssignmentPopupError(
-                "Danh sách phiếu trong popup không khớp lô dự kiến; đã hủy để tránh giao trùng"
-            )
+        tickets = [item.ticket for item in assignments]
+        dialog, employee_grid = await self._open_assignment(tickets)
         employee_rows = employee_grid.locator(".e-gridcontent tr.e-row")
         # The dialog shell is displayed before its employee API/render is
         # complete. Do not treat that temporary empty grid as "not found".
@@ -2273,6 +2256,7 @@ class OneBSSClient:
                 await name_filter.fill("")
                 await name_filter.press("Enter")
 
+        await self._verify_assignment_popup(tickets)
         await self._save_and_send_sms()
 
         await _close_assignment_dialogs(self.page)

@@ -25,6 +25,12 @@ jobs:
         run: |
           uv sync --extra packaging
           uv run python -c "from pathlib import Path; from ats_onebss.config import load_config; from ats_onebss.rules import load_rules, load_project_rules; c=load_config(Path('regions/central/config.toml')); print(f'{len(load_rules(c.rules_file))} service rules, {len(load_project_rules(c.project_rules_file))} project rules')"
+      - name: Test assignment grid in Chromium
+        shell: pwsh
+        run: |
+          uv sync --frozen --extra dev --extra packaging
+          uv run --frozen --extra dev playwright install chromium
+          uv run --frozen --extra dev pytest -q
       - name: Build Windows app
         shell: pwsh
         run: ./scripts/build_app.ps1
@@ -42,6 +48,11 @@ jobs:
         shell: pwsh
         run: |
           $app = Resolve-Path "dist/ATS-OneBSS/ATS-OneBSS.exe"
+          $signature = Get-AuthenticodeSignature -FilePath $app
+          Write-Host "Authenticode: $($signature.Status)"
+          if ($signature.Status -notin @("Valid", "NotSigned")) {
+            throw "Invalid Authenticode status: $($signature.Status)"
+          }
           $process = Start-Process -FilePath $app -PassThru
           Start-Sleep -Seconds 8
           if ($process.HasExited) {
@@ -56,5 +67,9 @@ jobs:
           name: ATS OneBSS Miền Trung ${{ inputs.release_tag || github.ref_name }}
           body: |
             ATS OneBSS Miền Trung dành cho Windows x64.
+
+            - Đọc phiếu theo nhãn cột trên lưới OneBSS mới và đọc riêng Tên khách hàng.
+            - Chọn checkbox trong Shadow DOM và đối chiếu cặp mã giao dịch, mã thuê bao trước khi giao.
+            - Dừng trước Ghi lại và Gửi SMS nếu hộp Giao việc trả về lô khác.
 
             Giải nén và chạy ATS-OneBSS.exe. Cấu hình, workbook và dữ liệu giao phiếu thuộc riêng miền Trung.
